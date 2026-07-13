@@ -1,0 +1,16 @@
+[Unit]
+Description=42.space Telegram alert bot (ft42-tg-bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/ft42-tg-bot
+EnvironmentFile=/home/ubuntu/ft42-tg-bot/.env
+ExecStart=/home/ubuntu/ft42-tg-bot/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8642
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

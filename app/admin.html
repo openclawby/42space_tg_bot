@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>42.space TG Bot 管理台</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: -apple-system, "PingFang SC", sans-serif; background:#0d1117; color:#e6edf3;
+         max-width: 780px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 20px; } h2 { font-size: 15px; color:#7d8590; margin: 24px 0 8px; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:16px; margin-bottom:14px; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:7px 0; }
+  .row label { flex:1; font-size:14px; }
+  .row small { color:#7d8590; display:block; }
+  input[type=number] { width:130px; background:#0d1117; color:#e6edf3; border:1px solid #30363d;
+                       border-radius:6px; padding:6px 8px; font-size:14px; }
+  input[type=text] { width:220px; background:#0d1117; color:#e6edf3; border:1px solid #30363d;
+                     border-radius:6px; padding:6px 8px; font-size:13px; }
+  input[type=checkbox] { transform: scale(1.3); }
+  button { background:#238636; color:#fff; border:0; border-radius:6px; padding:9px 18px;
+           font-size:14px; cursor:pointer; }
+  button.gray { background:#30363d; }
+  #msg { margin-left:12px; font-size:13px; }
+  .stat { display:inline-block; margin-right:18px; font-size:13px; color:#7d8590; }
+  .stat b { color:#e6edf3; }
+  .alert-item { border-bottom:1px solid #21262d; padding:8px 0; font-size:12.5px; white-space:pre-wrap;
+                word-break:break-all; color:#9da7b1; }
+  .alert-item .k { color:#58a6ff; margin-right:8px; }
+  .err { color:#f85149; font-size:12.5px; }
+</style>
+</head>
+<body>
+<h1>🤖 42.space TG Bot 管理台</h1>
+
+<div class="card" id="status">加载中...</div>
+
+<h2>① 尾盘预警（结束前提醒）</h2>
+<div class="card">
+  <div class="row"><label>启用</label><input type="checkbox" id="ending_enabled"></div>
+  <div class="row"><label>提前分钟数<small>结束前 N 分钟内触发（默认 16）</small></label>
+    <input type="number" id="ending_minutes" min="1" step="1"></div>
+  <div class="row"><label>Total MCap 下限 (USDT)<small>低于此市值的市场不提醒</small></label>
+    <input type="number" id="ending_mcap_min" min="0" step="10"></div>
+</div>
+
+<h2>② 新盘提醒（刚开启的预测）</h2>
+<div class="card">
+  <div class="row"><label>启用</label><input type="checkbox" id="new_enabled"></div>
+  <div class="row"><label>Total MCap 下限 (USDT)<small>低于此市值的新盘不提醒（新盘通常很小，默认 0）</small></label>
+    <input type="number" id="new_mcap_min" min="0" step="10"></div>
+  <div class="row"><label>新鲜窗口 (分钟)<small>创建时间在 N 分钟内才算“新盘”</small></label>
+    <input type="number" id="new_window_min" min="1" step="1"></div>
+</div>
+
+<h2>🔇 屏蔽规则（作用于 ①新盘 + ②尾盘，不影响大额交易）</h2>
+<div class="card">
+  <div class="row"><label>屏蔽关键词<small>逗号分隔；命中标题（中英文均匹配）的盘不提醒，如 BTC price range</small></label>
+    <input type="text" id="mute_keywords" style="width:320px"></div>
+</div>
+
+<h2>③ 大额交易（≥ X 美金）</h2>
+<div class="card">
+  <div class="row"><label>启用</label><input type="checkbox" id="trade_enabled"></div>
+  <div class="row"><label>X 值 (USDT)<small>单笔交易 collateral ≥ X 触发</small></label>
+    <input type="number" id="trade_usd_min" min="0" step="50"></div>
+  <div class="row"><label>排除类型<small>逗号分隔，默认 FINALISE,CLAIM</small></label>
+    <input type="text" id="trade_exclude_types"></div>
+</div>
+
+<div style="margin:18px 0;">
+  <button onclick="save()">💾 保存（下一轮生效）</button>
+  <button class="gray" onclick="testSend()">📨 发送测试消息</button>
+  <span id="msg"></span>
+</div>
+
+<h2>最近告警（最新 20 条）</h2>
+<div class="card" id="alerts">-</div>
+
+<script>
+const FIELDS = ["ending_enabled","ending_minutes","ending_mcap_min","new_enabled",
+                "new_mcap_min","new_window_min","trade_enabled","trade_usd_min",
+                "trade_exclude_types","mute_keywords"];
+
+async function load() {
+  const r = await fetch("/api/state"); const d = await r.json();
+  for (const f of FIELDS) {
+    const el = document.getElementById(f); if (!el) continue;
+    if (el.type === "checkbox") el.checked = d.settings[f] === "1";
+    else el.value = d.settings[f] ?? "";
+  }
+  const s = d.status;
+  const age = s.last_cycle_ts ? Math.round(s.now - Number(s.last_cycle_ts)) : "-";
+  const cr = s.credits || {};
+  document.getElementById("status").innerHTML =
+    `<span class="stat">上次扫描: <b>${age}s 前</b></span>` +
+    `<span class="stat">Live 市场: <b>${s.live_markets || "-"}</b></span>` +
+    `<span class="stat">TG: <b>${s.tg_configured ? "✅ 已配置" : "❌ 未配置"}</b></span>` +
+    `<span class="stat">订阅者: <b>${s.subscribers ?? 0}</b></span>` +
+    `<span class="stat">Clawby 余额: <b>${cr.remaining ?? "-"}</b></span>` +
+    (s.last_error ? `<div class="err">最近错误: ${s.last_error}</div>` : "");
+  document.getElementById("alerts").innerHTML = (d.recent_alerts || []).map(a =>
+    `<div class="alert-item"><span class="k">[${a.kind}] ${new Date(a.ts*1000).toLocaleString()}</span>` +
+    `${a.text.replace(/<[^>]+>/g, "").slice(0, 400)}</div>`).join("") || "暂无";
+}
+
+async function save() {
+  const payload = {};
+  for (const f of FIELDS) {
+    const el = document.getElementById(f);
+    payload[f] = el.type === "checkbox" ? (el.checked ? "1" : "0") : el.value;
+  }
+  const r = await fetch("/api/settings", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+  const d = await r.json();
+  document.getElementById("msg").textContent = d.ok ? "✅ 已保存" : "❌ " + (d.error || "失败");
+  setTimeout(() => document.getElementById("msg").textContent = "", 3000);
+}
+
+async function testSend() {
+  document.getElementById("msg").textContent = "发送中...";
+  const r = await fetch("/api/test-send", {method: "POST"});
+  const d = await r.json();
+  document.getElementById("msg").textContent = d.ok ? "✅ 已发送，查看 TG" : "❌ 发送失败（检查 token/chat_id）";
+}
+
+load(); setInterval(load, 15000);
+</script>
+</body>
+</html>
