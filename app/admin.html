@@ -18,6 +18,8 @@
   input[type=text] { width:220px; background:#0d1117; color:#e6edf3; border:1px solid #30363d;
                      border-radius:6px; padding:6px 8px; font-size:13px; }
   input[type=checkbox] { transform: scale(1.3); }
+  select { max-width:320px; background:#0d1117; color:#e6edf3; border:1px solid #30363d;
+           border-radius:6px; padding:6px 8px; font-size:13px; }
   button { background:#238636; color:#fff; border:0; border-radius:6px; padding:9px 18px;
            font-size:14px; cursor:pointer; }
   button.gray { background:#30363d; }
@@ -68,6 +70,30 @@
     <input type="text" id="trade_exclude_types"></div>
 </div>
 
+<h2>📣 消息通道（TG / Discord · 保存即热生效）</h2>
+<div class="card">
+  <div class="row"><label>消息语言<small>所有告警与回复的语言</small></label>
+    <select id="msg_lang"><option value="en">English</option><option value="zh">中文</option></select></div>
+  <div class="row"><label>TG 推送目标<small>chat[:topic]，逗号分隔；留空用 .env 的 TG_CHAT_ID</small></label>
+    <input type="text" id="tg_chat_id" style="width:320px" placeholder="-1001234567890:123"></div>
+  <div class="row"><label>TG 白名单<small>bot 仅在这些 chat/topic 发言；留空用 .env 的 TG_ALLOWED_CHATS</small></label>
+    <input type="text" id="tg_allowed_chats" style="width:320px" placeholder="-1001234567890:123"></div>
+  <div class="row"><label>Discord 推送</label><input type="checkbox" id="discord_enabled"></div>
+  <div class="row"><label>Discord Webhook<small>https://discord.com/api/webhooks/…</small></label>
+    <input type="password" id="discord_webhook" style="width:320px" autocomplete="off"></div>
+</div>
+
+<h2>🤖 AI 接口（OpenRouter · 翻译 + 胜率分析）</h2>
+<div class="card">
+  <div class="row"><label>API Key<small>sk-or-v1-… 保存后下一次调用即用新 key，无需重启</small></label>
+    <input type="password" id="openrouter_api_key" style="width:320px" placeholder="sk-or-v1-…"
+           autocomplete="off"></div>
+  <div class="row"><label>模型<small>OpenRouter 全部在线模型，选择后保存即切换</small></label>
+    <select id="openrouter_model"><option value="">加载中…</option></select></div>
+  <div class="row"><label>胜率分析提示词<small>占位符：{question} {outcomes} {posts} {reason_lang}（语言自动跟随上方设置）</small></label>
+    <textarea id="ai_prompt_pick" style="width:100%;height:120px;font-family:monospace;font-size:12px"></textarea></div>
+</div>
+
 <div style="margin:18px 0;">
   <button onclick="save()">💾 保存（下一轮生效）</button>
   <button class="gray" onclick="testSend()">📨 发送测试消息</button>
@@ -80,13 +106,42 @@
 <script>
 const FIELDS = ["ending_enabled","ending_minutes","ending_mcap_min","new_enabled",
                 "new_mcap_min","new_window_min","trade_enabled","trade_usd_min",
-                "trade_exclude_types","mute_keywords"];
+                "trade_exclude_types","mute_keywords",
+                "openrouter_api_key","openrouter_model",
+                "msg_lang","tg_chat_id","tg_allowed_chats",
+                "discord_enabled","discord_webhook","ai_prompt_pick"];
+
+let modelsLoaded = false;
+async function loadModels() {
+  const sel = document.getElementById("openrouter_model");
+  try {
+    const r = await fetch("/api/models"); const d = await r.json();
+    if ((d.models || []).length) {
+      sel.innerHTML = d.models.map(m =>
+        `<option value="${m.id}">${m.id}${m.name && m.name !== m.id ? "　—　" + m.name : ""}</option>`).join("");
+      modelsLoaded = true;
+    }
+  } catch (e) { /* keep whatever options exist; current value is re-added below */ }
+}
+
+function setModel(val) {
+  const sel = document.getElementById("openrouter_model");
+  if (val && ![...sel.options].some(o => o.value === val)) {
+    const o = document.createElement("option");
+    o.value = val; o.textContent = val + "　—　(当前值，不在在线列表中)";
+    sel.prepend(o);
+  }
+  if (val) sel.value = val;
+}
 
 async function load() {
   const r = await fetch("/api/state"); const d = await r.json();
+  if (!modelsLoaded) await loadModels();
   for (const f of FIELDS) {
     const el = document.getElementById(f); if (!el) continue;
+    if (document.activeElement === el) continue;  // don't clobber mid-edit values
     if (el.type === "checkbox") el.checked = d.settings[f] === "1";
+    else if (f === "openrouter_model") setModel(d.settings[f] ?? "");
     else el.value = d.settings[f] ?? "";
   }
   const s = d.status;
@@ -98,6 +153,7 @@ async function load() {
     `<span class="stat">TG: <b>${s.tg_configured ? "✅ 已配置" : "❌ 未配置"}</b></span>` +
     `<span class="stat">订阅者: <b>${s.subscribers ?? 0}</b></span>` +
     `<span class="stat">Clawby 余额: <b>${cr.remaining ?? "-"}</b></span>` +
+    `<span class="stat">AI: <b>${d.settings.openrouter_api_key ? "✅ " + (d.settings.openrouter_model || "?") : "❌ 未配置"}</b></span>` +
     (s.last_error ? `<div class="err">最近错误: ${s.last_error}</div>` : "");
   document.getElementById("alerts").innerHTML = (d.recent_alerts || []).map(a =>
     `<div class="alert-item"><span class="k">[${a.kind}] ${new Date(a.ts*1000).toLocaleString()}</span>` +

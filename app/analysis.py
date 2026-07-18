@@ -4,14 +4,15 @@ Crypto valuation markets (CA / pair found in the resolution criteria):
   query DexScreener via the Clawby relay -> live FDV / MCap / price ->
   deterministically match the value against the outcome buckets.
 
-Everything else: X (Twitter) search via relay -> LLM verdict (sub2api,
+Everything else: X (Twitter) search via relay -> LLM verdict (OpenRouter,
 optional) -> plain mention-count heuristic as the keyless fallback.
 """
 import json
 import logging
 import re
 
-from . import clawby, tg, translate
+from . import clawby, db, llm, tg
+from .i18n import t
 
 log = logging.getLogger("analysis")
 
@@ -190,14 +191,14 @@ def _match_bucket(market, value):
 
 def _bucket_line(hit, value, prefix):
     if not hit:
-        return f"{prefix} 未落入任何列出区间"
+        return t("outside_bucket", prefix=prefix)
     lo, hi = hit[1], hit[2]
     pos = []
     if lo != float("-inf") and value:
-        pos.append(f"距下界 {(value - lo) / value * 100:+.1f}%")
+        pos.append(t("above_lower", pct=(value - lo) / value * 100))
     if hi != float("inf") and value:
-        pos.append(f"距上界 {(hi - value) / value * 100:.1f}%")
-    return f"{prefix} <b>「{tg.esc(hit[0])}」</b>" + ("  (" + " · ".join(pos) + ")" if pos else "")
+        pos.append(t("to_upper", pct=(hi - value) / value * 100))
+    return f"{prefix} <b>“{tg.esc(hit[0])}”</b>" + ("  (" + " · ".join(pos) + ")" if pos else "")
 
 
 async def crypto_verdict(market, criteria_text):
@@ -214,7 +215,7 @@ async def crypto_verdict(market, criteria_text):
     price = float(pair.get("priceUsd") or 0)
     if refs["metric"] == "fdv":
         value_spot = price * refs["max_supply"] if (refs["max_supply"] and price) else float(pair.get("fdv") or 0)
-        basis = (f"价 × 供应 {refs['max_supply']:,.0f}" if refs["max_supply"] else "DexScreener fdv")
+        basis = (t("basis_supply", supply=refs['max_supply']) if refs["max_supply"] else "DexScreener fdv")
     elif refs["metric"] == "mcap":
         value_spot = float(pair.get("marketCap") or pair.get("fdv") or 0)
         basis = "DexScreener marketCap"
@@ -223,7 +224,7 @@ async def crypto_verdict(market, criteria_text):
         basis = "DexScreener price"
     if not value_spot:
         return None
-    metric_label = {"fdv": "FDV", "mcap": "MCap", "price": "价格"}[refs["metric"]]
+    metric_label = {"fdv": "FDV", "mcap": "MCap", "price": t("metric_price")}[refs["metric"]]
     src = f"{pair.get('dexId', '?')}@{pair.get('chainId', '?')}"
     h1 = (pair.get("priceChange") or {}).get("h1")
 
@@ -234,34 +235,34 @@ async def crypto_verdict(market, criteria_text):
         sma_result = await _sma_price(pair.get("chainId"), token_for_kline,
                                       refs["sma_len"], refs["sma_tf"])
 
-    lines = [f"🔮 <b>实测胜率分析</b>（{tg.esc(src)} · {tg.esc(basis)}）"]
+    lines = [t("live_check", src=tg.esc(src), basis=tg.esc(basis))]
     if sma_result:
         sma, used = sma_result
         value_sma = value_spot * (sma / price)  # every metric here scales linearly with price
         hit_sma, _ = _match_bucket(market, value_sma)
         hit_spot, _ = _match_bucket(market, value_spot)
-        lines.append(f"判定口径 {metric_label} <b>{_fmt_usd(value_sma)}</b>"
-                     f"（SMA{refs['sma_len']}×{refs['sma_tf']}m 实算, {used}根）")
-        lines.append(_bucket_line(hit_sma, value_sma, "→ 命中 ✅"))
+        lines.append(t("res_basis", metric=metric_label, value=_fmt_usd(value_sma),
+                       n=refs['sma_len'], tf=refs['sma_tf'], used=used))
+        lines.append(_bucket_line(hit_sma, value_sma, t("hits")))
         if hit_spot and hit_sma and hit_spot[0] != hit_sma[0]:
-            lines.append(f"⚠️ 实时 {metric_label} {_fmt_usd(value_spot)} 已落入 "
-                         f"<b>「{tg.esc(hit_spot[0])}」</b> — 均价滞后于现价，区间可能迁移")
+            lines.append(t("spot_migrate", metric=metric_label,
+                           value=_fmt_usd(value_spot), bucket=tg.esc(hit_spot[0])))
         else:
-            lines.append(f"实时 {metric_label} {_fmt_usd(value_spot)} · 同区间")
+            lines.append(t("spot_same", metric=metric_label, value=_fmt_usd(value_spot)))
     else:
         hit_spot, any_bucket = _match_bucket(market, value_spot)
         if not any_bucket:
             return None
-        lines.append(f"当前 {metric_label} <b>{_fmt_usd(value_spot)}</b>（实时）")
-        lines.append(_bucket_line(hit_spot, value_spot, "→ 命中 ✅"))
+        lines.append(t("current_spot", metric=metric_label, value=_fmt_usd(value_spot)))
+        lines.append(_bucket_line(hit_spot, value_spot, t("hits")))
         if refs["sma_len"]:
-            vol_note = f"，近1h波动 {h1}%" if h1 is not None else ""
-            lines.append(f"<i>⚠️ 该盘判定口径为 SMA{refs['sma_len']}×{refs['sma_tf']}分钟均价，"
-                         f"本链({tg.esc(str(pair.get('chainId')))})无K线源，上为实时估算{vol_note}</i>")
+            vol_note = t("vol_note", h1=h1) if h1 is not None else ""
+            lines.append(t("no_kline", n=refs['sma_len'], tf=refs['sma_tf'],
+                           chain=tg.esc(str(pair.get('chainId'))), vol=vol_note))
     # official resolution chart differs from our data source -> basis-risk note
     src_name = refs.get("source_name") or ""
     if src_name and "dex screener" not in src_name.lower() and "dexscreener" not in src_name.lower():
-        lines.append(f"<i>⚠️ 官方判定源为「{tg.esc(src_name)}」，本估算基于 DEX 聚合价，或有基差</i>")
+        lines.append(t("official_src", src=tg.esc(src_name)))
     return "\n".join(lines)
 
 
@@ -291,9 +292,9 @@ async def x_ai_verdict(market):
 
     verdict = await _llm_pick(question, outcomes, texts) if texts else None
     if verdict:
-        return ("🔮 <b>AI 胜率分析</b>（X 情报 · 仅供参考）\n"
-                f"最可能: <b>「{tg.esc(verdict['pick'])}」</b>\n"
-                f"<i>{tg.esc(verdict['reason'][:150])}</i>")
+        return (t("ai_read") + "\n"
+                + t("most_likely", pick=tg.esc(verdict['pick'])) + "\n"
+                + f"<i>{tg.esc(verdict['reason'][:150])}</i>")
     # keyless / LLM-failed fallback: mention-count heuristic over fetched posts
     if texts and outcomes:
         joined = " ".join(texts).lower()
@@ -302,42 +303,39 @@ async def x_ai_verdict(market):
         if counts:
             counts.sort(key=lambda x: x[1], reverse=True)
             top = " · ".join(f"{tg.esc(n)}×{c}" for n, c in counts[:4])
-            return f"🔮 <b>X 热度统计</b>（近12条提及 · 非AI判断）\n{top}"
+            return t("x_mentions") + f"\n{top}"
     return None
 
 
 async def _llm_pick(question, outcomes, texts):
-    if not (translate.SUB2API_BASE and translate.SUB2API_KEY):
+    if not llm.configured():
         return None
-    prompt = (f"Prediction market question: {question}\n"
-              f"Outcomes: {json.dumps(outcomes, ensure_ascii=False)}\n"
-              f"Recent X posts:\n" + "\n".join(f"- {t}" for t in texts[:12]) +
-              "\n\nBased ONLY on the evidence above, which outcome is most likely to win? "
-              'Reply as JSON: {"pick": "<exact outcome name>", "reason": "<one sentence in Simplified Chinese>"}')
+    template = db.get_settings()["_raw"].get("ai_prompt_pick") or ""
     try:
-        import httpx
-        async with httpx.AsyncClient(timeout=40) as client:
-            resp = await client.post(
-                f"{translate.SUB2API_BASE.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {translate.SUB2API_KEY}"},
-                json={"model": translate.SUB2API_MODEL, "temperature": 0,
-                      "messages": [{"role": "user", "content": prompt}]},
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            m = re.search(r"\{.*\}", content, re.S)
-            out = json.loads(m.group(0)) if m else None
-            if out and out.get("pick") in outcomes:
-                return {"pick": out["pick"], "reason": str(out.get("reason", ""))}
+        prompt = template.format(
+            question=question,
+            outcomes=json.dumps(outcomes, ensure_ascii=False),
+            posts="\n".join(f"- {x}" for x in texts[:12]),
+            reason_lang=t("reason_lang"))
+    except (KeyError, IndexError) as exc:
+        log.warning("ai_prompt_pick template broken (%s); using it verbatim", exc)
+        prompt = template
+    content = await llm.chat([{"role": "user", "content": prompt}])
+    if not content:
+        return None
+    try:
+        m = re.search(r"\{.*\}", content, re.S)
+        out = json.loads(m.group(0)) if m else None
+        if out and out.get("pick") in outcomes:
+            return {"pick": out["pick"], "reason": str(out.get("reason", ""))}
     except Exception as exc:  # noqa: BLE001
-        log.warning("llm pick failed: %s", exc)
+        log.warning("llm pick parse failed: %s", exc)
     return None
 
 
 # -- entry ----------------------------------------------------------------------
 
-FOOTER = ("<i>💡 使用 Clawby skills 进行本地 AI 分析会更加精准</i>\n"
-          "<i>🌐 https://www.openclawby.com/</i>")
+
 
 
 async def analyze_market(market, criteria_source_text):
@@ -346,7 +344,7 @@ async def analyze_market(market, criteria_source_text):
         result = await crypto_verdict(market, criteria_source_text)
         if not result:
             result = await x_ai_verdict(market)
-        return (result + "\n" + FOOTER) if result else ""
+        return (result + "\n" + t("footer")) if result else ""
     except Exception as exc:  # noqa: BLE001
         log.warning("analysis failed for %s: %s", market.get("address", "?"), exc)
         return ""

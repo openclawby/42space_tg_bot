@@ -1,15 +1,16 @@
 """Criteria translation: anything -> Simplified Chinese.
 
-Chain: already-Chinese -> zhconv (local, free) | English -> sub2api LLM (if
-configured) -> Google free endpoint -> give up (original text). Results are
-cached per market in SQLite by the caller.
+Chain: already-Chinese -> zhconv (local, free) | English -> OpenRouter LLM
+(key/model set in the admin page) -> Google free endpoint -> give up
+(original text). Results are cached per market in SQLite by the caller.
 """
 import json
 import logging
-import os
 import re
 
 import httpx
+
+from . import llm
 
 try:
     from zhconv import convert as _zhconv
@@ -18,10 +19,6 @@ except ImportError:  # dependency missing: degrade to no-op
         return text
 
 log = logging.getLogger("translate")
-
-SUB2API_BASE = os.environ.get("SUB2API_BASE", "")       # e.g. http://127.0.0.1:8080/v1
-SUB2API_KEY = os.environ.get("SUB2API_KEY", "")
-SUB2API_MODEL = os.environ.get("SUB2API_MODEL", "gpt-4o-mini")
 
 _CJK = re.compile(r"[一-鿿]")
 
@@ -37,32 +34,14 @@ def to_simplified(text):
     return _zhconv(text, "zh-cn")
 
 
-async def _via_sub2api(text):
-    if not (SUB2API_BASE and SUB2API_KEY):
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(
-                f"{SUB2API_BASE.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {SUB2API_KEY}"},
-                json={
-                    "model": SUB2API_MODEL,
-                    "messages": [
-                        {"role": "system",
-                         "content": "Translate the user's text into Simplified Chinese. "
-                                    "Keep line breaks, numbers, dates and URLs exactly as-is. "
-                                    "Output only the translation."},
-                        {"role": "user", "content": text},
-                    ],
-                    "temperature": 0,
-                },
-            )
-            resp.raise_for_status()
-            out = resp.json()["choices"][0]["message"]["content"].strip()
-            return out or None
-    except Exception as exc:  # noqa: BLE001
-        log.warning("sub2api translate failed: %s", exc)
-        return None
+async def _via_openrouter(text):
+    return await llm.chat([
+        {"role": "system",
+         "content": "Translate the user's text into Simplified Chinese. "
+                    "Keep line breaks, numbers, dates and URLs exactly as-is. "
+                    "Output only the translation."},
+        {"role": "user", "content": text},
+    ])
 
 
 async def _via_google(text):
@@ -90,7 +69,7 @@ async def to_chinese(text):
         return ""
     if cjk_ratio(text) > 0.25:          # already Chinese: just normalize script
         return to_simplified(text)
-    translated = await _via_sub2api(text) or await _via_google(text)
+    translated = await _via_openrouter(text) or await _via_google(text)
     if translated:
         return to_simplified(translated)
     return text

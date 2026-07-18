@@ -9,33 +9,22 @@ import logging
 import httpx
 
 from . import config, db
+from .i18n import t
 
 log = logging.getLogger("responder")
 
 API = "https://api.telegram.org/bot{token}/{method}"
 
-WELCOME = (
-    "👋 欢迎使用 <b>42.space 预测市场告警机器人</b>！\n\n"
-    "✅ <b>本对话已订阅推送</b>，你将自动收到：\n"
-    "⏳ <b>尾盘预警</b> — 距最后下注 ≤16 分钟的盘口（赔率 / 中文判定标准 / 实测胜率分析）\n"
-    "🆕 <b>新盘上线</b> — 新预测开盘即知\n"
-    "🐋 <b>大额交易</b> — 单笔 ≥$500 的鲸鱼动向\n\n"
-    "发送 /stop 可随时退订。\n\n"
-    "📡 数据源：Clawby 聚合 API\n"
-    "🌐 https://www.openclawby.com/"
-)
-
-GOODBYE = "👋 已退订推送。随时发送 /start 重新订阅。"
-HELP_UNSUBSCRIBED = "ℹ️ 当前未订阅。发送 /start 订阅 42.space 预测市场告警。"
-
-
-async def _reply(client, chat_id, text):
+async def _reply(client, chat_id, text, thread_id=None):
     text += config.invite_footer()  # CDC invite at the tail of every reply
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": True}
+    if thread_id is not None:       # answer inside the topic it came from
+        payload["message_thread_id"] = thread_id
     try:
         await client.post(
             API.format(token=config.TG_BOT_TOKEN, method="sendMessage"),
-            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-                  "disable_web_page_preview": True},
+            json=payload,
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("reply to %s failed: %s", chat_id, exc)
@@ -75,18 +64,30 @@ async def responder_loop():
                         continue
                     chat = message.get("chat") or {}
                     chat_id = chat.get("id")
+                    thread_id = message.get("message_thread_id")
                     name = chat.get("title") or chat.get("username") or chat.get("first_name") or ""
+                    settings_raw = db.get_settings()["_raw"]
+                    if not config.chat_allowed(chat_id, thread_id, settings_raw):
+                        # whitelist mode: stay completely silent elsewhere —
+                        # even a rejection reply would be speaking off-channel
+                        log.info("ignored %s from non-whitelisted chat %s topic %s (%s)",
+                                 cmd, chat_id, thread_id, name)
+                        continue
+                    # forum topics subscribe as "chat:topic" so alerts return
+                    # to the exact topic the /start came from
+                    sub_key = f"{chat_id}:{thread_id}" if thread_id else str(chat_id)
                     if cmd == "/start":
-                        db.subscribe(chat_id, name)
-                        log.info("subscribed %s (%s)", chat_id, name)
-                        await _reply(client, chat_id, WELCOME)
+                        db.subscribe(sub_key, name)
+                        log.info("subscribed %s (%s)", sub_key, name)
+                        await _reply(client, chat_id, t("welcome"), thread_id)
                     elif cmd == "/stop":
-                        db.unsubscribe(chat_id)
-                        log.info("unsubscribed %s (%s)", chat_id, name)
-                        await _reply(client, chat_id, GOODBYE)
+                        db.unsubscribe(sub_key)
+                        log.info("unsubscribed %s (%s)", sub_key, name)
+                        await _reply(client, chat_id, t("goodbye"), thread_id)
                     else:  # /help
-                        subscribed = str(chat_id) in set(db.active_subscribers())
-                        await _reply(client, chat_id, WELCOME if subscribed else HELP_UNSUBSCRIBED)
+                        subscribed = sub_key in set(db.active_subscribers())
+                        await _reply(client, chat_id,
+                                     t("welcome") if subscribed else t("help_unsub"), thread_id)
                 db.set_meta("tg_update_offset", offset)
             except Exception as exc:  # noqa: BLE001
                 log.warning("responder poll error: %s", exc)

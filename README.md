@@ -1,175 +1,200 @@
-# ft42-tg-bot — 42.space Prediction-Market Telegram Alert Bot
+# 🔮 42space-tg-bot — Prediction-Market Alert Bot (Telegram + Discord)
 
-> 🌐 [中文](./README.zh-CN.md) · **English**
+**English** | [中文](#-42space-tg-bot--预测市场告警机器人telegram--discord)
 
-A self-hosted Telegram bot that monitors [42.space](https://www.42.space) prediction markets in real time — **ending-soon / new-market / big-trade alerts** — and pushes them to your Telegram, with self-serve subscription for group members. Built on the Clawby aggregated API (`ft42_*` endpoints), **single-process FastAPI + SQLite**, no extra database required.
+A self-hosted alert bot for [42.space](https://www.42.space) prediction markets,
+powered by the Clawby aggregated API (`ft42_*` family). Single FastAPI process +
+SQLite, one scan cycle every 60 s — pushes to a Telegram chat/topic **and** a
+Discord webhook simultaneously, in **English or Chinese** (switchable at runtime).
 
----
+## ✨ What it does
 
-## ✨ Features
+| # | Feature | Logic |
+|---|---|---|
+| 1 | ⏳ **Ending soon** | Market closes for betting within ≤16 min (configurable) and MCap ≥ threshold → full odds ladder + resolution criteria + **live win-odds check** (DexScreener FDV/MCap/price matched against outcome buckets, real SMA when the market resolves on one; X + LLM fallback for non-crypto markets) |
+| 2 | 🆕 **New market** | First seen in the snapshot & freshly opened → market info (first boot seeds silently, no spam) |
+| 3 | 🐋 **Whale trades** | Volume-delta gated: only markets whose volume moved get an activity lookup; `collateral ≥ $X` triggers |
+| 4 | 🔧 **Admin panel** | `/admin` (Basic Auth): every threshold, message language (EN/中文), TG chat/topic targets, chat whitelist, Discord webhook, AI model + **editable AI prompt** — all hot-reload, no restart |
 
-| Feature | Description |
-|---|---|
-| ⏳ Ending-soon | When the last-bet time is ≤N minutes away (default 16) and total market cap meets the threshold → pushes all odds, resolution criteria, pool, volume, total MCap |
-| 🆕 New market | Pushes as soon as a new market opens (the first cycle seeds silently, no spam) |
-| 🐋 Big trade | Volume-delta gated; single trades ≥ $X (default 500) → pushed |
-| 🔧 Admin panel | `/admin` web page (Basic Auth): tune every threshold live, view status / API quota / recent alerts, one-click test push |
-| 🌏 Chinese translation | *(optional)* Translate English resolution criteria into Chinese via any OpenAI-compatible endpoint; shows English as-is when not configured |
-| 🎟️ Invite footer | *(optional)* Appends a community invite link to the end of every message |
+**Channel controls**: chat whitelist supports `chat_id` (whole chat) and
+`chat_id:topic_id` (a single forum topic) — the bot stays **completely silent**
+anywhere else (commands from non-whitelisted chats are ignored, not even
+rejected). Alerts land in the exact topic you configure.
 
-> Users send `/start` to the bot in Telegram to self-subscribe and `/stop` to unsubscribe — no admin action needed.
+## 🗂 Project Structure
 
----
-
-## 🚀 Quick Start (local)
-
-### 1. Prerequisites
-- **Python 3.10+**
-- A **Telegram Bot Token** (how-to below)
-- A **Clawby API Key** (`ft42_*` data source, from [openclawby.com](https://www.openclawby.com))
-
-### 2. Create a Telegram bot
-1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, and follow the prompts to get your **bot token** (looks like `123456:ABC-DEF...`).
-2. Send any message to your new bot (or add it to a group and post one) — this lets it read a chat id.
-
-### 3. Install dependencies
-```bash
-cd 42space_tg_bot
-python3 -m venv .venv
-./.venv/bin/pip install -r requirements.txt
+```
+42space_tg_bot/
+├── run: uvicorn app.main:app          # single process, port 8642
+├── requirements.txt                   # fastapi / httpx / uvicorn / zhconv
+├── .env.example                       # secrets template — copy to .env
+├── get_chat_id.py                     # helper: discover chat/topic ids
+├── deploy.sh                          # rsync + venv + systemd deploy (set DEPLOY_HOST)
+├── ft42bot.service                    # systemd unit
+└── app/
+    ├── main.py        # FastAPI app: admin page, settings API, loops boot
+    ├── scanner.py     # 60s cycle: one snapshot feeds the three detectors
+    ├── analysis.py    # win-odds engine: bucket parsing, DexScreener, SMA, X+LLM
+    ├── responder.py   # /start /stop /help self-service subscription (whitelisted)
+    ├── tg.py          # Telegram sender: HTML, 4096 chunking, topic targeting
+    ├── discord.py     # Discord webhook mirror: HTML→markdown, 2000 chunking
+    ├── i18n.py        # EN/中文 message catalog (admin-switchable)
+    ├── translate.py   # zh criteria translation chain (LLM → Google → none)
+    ├── llm.py         # OpenRouter chat wrapper
+    ├── clawby.py      # Clawby relay client (throttled for the free plan)
+    ├── config.py      # env secrets + DEFAULT_SETTINGS (seeded into DB)
+    ├── db.py          # SQLite: settings, dedup state, subscribers, alert log
+    └── admin.html     # the admin single-page UI
 ```
 
-### 4. Configure
+**Call budget**: one cycle = 1 × `ft42_markets` + ≤8 × `ft42_activity`
+(volume-changed markets only), globally throttled 3.2 s/call — safely inside
+the Clawby free plan's 20 req/min.
+
+## 🚀 Install & Run (local)
+
+**Prerequisites**: Python ≥ 3.10 · a Telegram bot token from
+[@BotFather](https://t.me/BotFather) · a [Clawby](https://www.openclawby.com/)
+API key. Optional: a Discord webhook URL, an OpenRouter key for AI analysis.
+
 ```bash
+# 1. Install
+python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+
+# 2. Configure secrets
 cp .env.example .env
-```
-Edit `.env` and fill in at least `CLAWBY_API_KEY`, `TG_BOT_TOKEN`, `ADMIN_PASSWORD`. See the **Configuration (.env)** section below for all variables.
+#    fill in: CLAWBY_API_KEY / TG_BOT_TOKEN / TG_CHAT_ID / ADMIN_PASSWORD
 
-### 5. Get your TG_CHAT_ID (optional but recommended)
-```bash
-TG_BOT_TOKEN=your_token python3 get_chat_id.py
-```
-It lists candidate chat ids; put the one(s) you want into `TG_CHAT_ID` in `.env` (comma-separated).
-> You can also leave it blank and just send `/start` to the bot in Telegram to self-subscribe.
+# 3. Find your chat / topic id (message the bot or add it to the group first)
+TG_BOT_TOKEN=xxx python3 get_chat_id.py
+#    forum supergroups: use  -100xxxxxxxxxx:TOPIC_ID  to target one topic
 
-### 6. Run
-```bash
+# 4. Run
 set -a; source .env; set +a
 ./.venv/bin/uvicorn app.main:app --port 8642
-```
-- Admin panel: <http://127.0.0.1:8642/admin> (username `admin`, password = your `ADMIN_PASSWORD`)
-- Send `/start` to the bot in Telegram → once you get the welcome message you're subscribed and will start receiving alerts.
-
----
-
-## 🔧 Configuration (.env)
-
-| Variable | Required | Description |
-|---|:---:|---|
-| `CLAWBY_API_KEY` | ✅ | Clawby aggregated-API key (`ft42_*` data source). Free tier ~20 calls/min. |
-| `TG_BOT_TOKEN` | ✅ | Bot token from @BotFather. |
-| `TG_CHAT_ID` | ➖ | Default broadcast chat id(s), comma-separated. Leave blank to rely purely on `/start` self-subscription. |
-| `ADMIN_PASSWORD` | ✅ | Password for the `/admin` panel (username is always `admin`). **Change this.** |
-| `SUB2API_BASE`<br>`SUB2API_KEY`<br>`SUB2API_MODEL` | ➖ | An **OpenAI-compatible** endpoint for Chinese translation. Point it at your own relay or any official LLM (OpenAI, etc.) with its base url / api key / model name. **Leave blank to skip translation** and show the English criteria as-is. |
-| `CDC_INVITE_URL`<br>`CDC_INVITE_TEXT` | ➖ | Invite footer appended to every message. Set `CDC_INVITE_URL` empty to disable it. |
-| `SCAN_INTERVAL` / `RELAY_MIN_GAP` / `ACTIVITY_BUDGET` / `MARKET_LOCALE` / `TZ_OFFSET_HOURS` / … | ➖ | Scan frequency, rate limiting, timezone, and other tuning knobs; defaults shown in `.env.example`. |
-
-> ⚠️ **`.env` is loaded by systemd's `EnvironmentFile`, which does NOT support inline `#` comments**; wrap values containing spaces in double quotes (e.g. `CDC_INVITE_TEXT="🎟️ Join CDC"`). Just follow the format in `.env.example`.
-
----
-
-## 🖥️ Deploy to a server (production, systemd)
-
-Get a Linux server (Ubuntu, etc.) and use the bundled `deploy.sh` for a one-shot deploy: **rsync upload → create venv & install deps → install and start the systemd service.**
-
-### One-command deploy
-Run from your **local** project directory:
-```bash
-DEPLOY_HOST=ubuntu@YOUR_SERVER_IP \
-DEPLOY_KEY=~/.ssh/your_key.pem \
-./deploy.sh
-```
-Supported environment variables:
-- **`DEPLOY_HOST`** (required): `user@host`, e.g. `ubuntu@1.2.3.4`
-- `DEPLOY_KEY`: SSH private key path (default `~/.ssh/id_rsa`); can also be the first argument: `./deploy.sh ~/.ssh/your_key.pem`
-- `DEPLOY_DEST`: remote install directory (default `/home/ubuntu/ft42-tg-bot`)
-
-On the first deploy the script creates a remote `.env` from `.env.example` and tells you to fill it in:
-```bash
-ssh -i ~/.ssh/your_key.pem ubuntu@YOUR_SERVER_IP
-nano /home/ubuntu/ft42-tg-bot/.env      # fill in your keys
-sudo systemctl restart ft42bot
-```
-> If you change `DEPLOY_DEST` or the remote user isn't `ubuntu`, update `WorkingDirectory` / `ExecStart` / `EnvironmentFile` in `ft42bot.service` to match.
-
-### Service management
-```bash
-sudo systemctl status ft42bot      # status
-sudo systemctl restart ft42bot     # restart
-journalctl -u ft42bot -f           # live logs
+#    admin panel: http://127.0.0.1:8642/admin   (user: admin)
 ```
 
-### Manual deploy (without deploy.sh)
-1. Copy the project to the server, e.g. `/home/ubuntu/ft42-tg-bot`
-2. `python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt`
-3. `cp .env.example .env` and fill it in
-4. `sudo cp ft42bot.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ft42bot`
+First boot seeds all runtime settings into SQLite — from then on the **admin
+panel is the source of truth** (env vars are only first-boot seeds for those).
 
-> 🔒 **Security note:** the admin panel listens on `0.0.0.0:8642` by default. For public access, allow only your own IP in the firewall/security group and **strongly** put it behind nginx + HTTPS; or don't expose it at all and use an SSH tunnel: `ssh -L 8642:localhost:8642 user@your-server`, then open <http://localhost:8642/admin> locally.
+## ⚙️ Configuration
 
----
-
-## 🧠 How it works
-
-- Each cycle (`SCAN_INTERVAL` seconds): **1× `ft42_markets`** (shared by all three detectors) + **≤`ACTIVITY_BUDGET`× `ft42_activity`** (only for markets whose volume changed).
-- A global `RELAY_MIN_GAP` (default 3.2s) throttle keeps you safely under the free-tier 20 calls/min.
-- Dedup: ending-soon once per market, new-market by first-seen, trades idempotent by txHash; **restarts never re-alert** (state stored in SQLite).
-- Both alerts and self-subscription replies append the invite footer (can be disabled).
-
-### Alert-metric assumptions (edit `scanner.py` if they differ from the 42.space page)
-- **Pool** = Σ(outcome.payout × mintedQuantity), an estimate of the collateral pool; **Total MCap** = the API's `totalMarketCap`
-- **Odds %** = that outcome's price ÷ the sum of all outcomes' prices (normalized)
-- Market link format `https://www.42.space/event/{contract_address}`, overridable via `MARKET_URL_TMPL`
-- Trade types: `FINALISE,CLAIM` excluded by default; everything else alerts once `collateral ≥ X` (configurable in the admin panel)
-
-### 💰 Cost note
-The Clawby free tier is ~20 calls/min, billed per call. With default settings the baseline is roughly **1,500–3,000 calls/day** (depending on market activity). If your alert volume is high, use a higher-tier key, or raise `SCAN_INTERVAL` / lower `ACTIVITY_BUDGET`.
-
----
-
-## 🩺 Troubleshooting
-
-| Symptom | What to check |
+| Where | What |
 |---|---|
-| **No alerts for a while after startup** | Usually normal — the first cycle seeds existing markets silently without pushing, and only markets meeting a threshold (ending countdown / MCap / trade size) fire. Use the admin panel's "test push" or `curl http://127.0.0.1:8642/health` (check `last_cycle_ts` / `live_markets`) to confirm scanning and delivery work. |
-| **No messages at all** | ① Make sure you sent `/start` to the bot (self-subscribe), or that `TG_CHAT_ID` in `.env` is correct; ② check send logs with `journalctl -u ft42bot -f`; ③ verify `TG_BOT_TOKEN`. |
-| **Criteria shown in English** | `SUB2API_*` isn't configured — that's expected. Fill in any OpenAI-compatible base / key / model to translate into Chinese. |
-| **429 / rate-limit in logs** | Free tier is 20 calls/min. Raise `RELAY_MIN_GAP` (longer gap between calls) or lower `ACTIVITY_BUDGET`. |
-| **Can't open the admin panel** | Confirm port `8642` is reachable (or use an SSH tunnel), the username is `admin`, and the password is `ADMIN_PASSWORD` from `.env`. |
-| **Config change has no effect** | Threshold changes apply live once saved in the admin panel; changes to **code or `.env`** need `sudo systemctl restart ft42bot`. |
+| `.env` | secrets & deploy constants: Clawby key, TG token, initial chat id, admin password, port, scan interval |
+| `/admin` → thresholds | ending window/MCap min, new-market window, whale trade $X, mute keywords |
+| `/admin` → 📣 channels | **message language (EN/中文)** · TG targets `chat[:topic]` · **chat whitelist** · Discord on/off + webhook |
+| `/admin` → 🤖 AI | OpenRouter key + model picker + **editable win-odds prompt** (`{question} {outcomes} {posts} {reason_lang}`) |
+
+Behavior notes:
+- Whitelist empty = open self-subscription (anyone can `/start`); set it to lock
+  the bot to your channels only.
+- Language `zh` also switches market titles to the official localized ones and
+  translates resolution criteria (cached per market); `en` uses source text
+  directly (zero translation cost).
+- Every outgoing message is mirrored to Discord when a webhook is set.
+
+## 📦 Deploy to a server (systemd)
+
+```bash
+DEPLOY_HOST=ubuntu@your-server ./deploy.sh ~/.ssh/your-key.pem
+# first deploy: ssh in, edit /home/ubuntu/ft42-tg-bot/.env, then
+#   sudo systemctl restart ft42bot
+# logs:  journalctl -u ft42bot -f
+```
+
+## 🔒 Security notes
+
+- `.env` is never rsynced by `deploy.sh`; keep it chmod 600.
+- The Discord webhook URL is a credential — anyone holding it can post to your
+  channel. Store it via the admin panel; regenerate it if it ever leaks.
+- httpx logging is kept at WARNING so the TG bot token never lands in journals.
+
+---
+---
+
+# 🔮 42space-tg-bot — 预测市场告警机器人（Telegram + Discord）
+
+[English](#-42space-tg-bot--prediction-market-alert-bot-telegram--discord) | **中文**
+
+自托管的 [42.space](https://www.42.space) 预测市场告警机器人,基于 Clawby 聚合
+API(`ft42_*` 接口族)。FastAPI 单进程 + SQLite,每 60 秒一轮扫描——同时推送
+Telegram 指定群/话题 **和** Discord webhook,消息语言**中英可切**(后台热切换)。
+
+## ✨ 功能
+
+| # | 功能 | 逻辑 |
+|---|---|---|
+| 1 | ⏳ **尾盘预警** | 距最后下注 ≤16 分钟(可调)且 MCap ≥ 阈值 → 完整赔率 + 判定标准 + **实测胜率分析**(DexScreener FDV/MCap/价格对照选项区间,判定口径为均价时实算 SMA;非加密盘走 X + LLM 兜底)|
+| 2 | 🆕 **新盘提醒** | 快照首现且刚开盘 → 推送市场信息(首轮启动静默入库,不刷屏)|
+| 3 | 🐋 **大额交易** | 成交量差分门控:只对 volume 变化的市场查 activity,`collateral ≥ $X` 触发 |
+| 4 | 🔧 **管理台** | `/admin`(Basic Auth):全部阈值、**消息语言(EN/中文)**、TG 目标与**白名单**、Discord webhook、AI 模型与**可编辑提示词**——全部热生效 |
+
+**频道管控**:白名单支持 `chat_id`(整群)与 `chat_id:topic_id`(单个话题),
+白名单之外机器人**完全静默**(不响应、不拒绝);告警精确投递到你配置的话题。
+
+## 🗂 项目结构
+
+见上方英文部分的结构树——`app/` 内:`scanner` 扫描循环、`analysis` 胜率引擎、
+`responder` 订阅命令、`tg`/`discord` 双通道发送、`i18n` 中英文案、
+`translate` 中文判定标准翻译链、`db` 设置与去重存储、`admin.html` 管理台。
+
+## 🚀 安装与运行(本地)
+
+**环境要求**:Python ≥ 3.10 · [@BotFather](https://t.me/BotFather) 创建的
+bot token · [Clawby](https://www.openclawby.com/) API key。可选:Discord
+webhook、OpenRouter key(AI 分析)。
+
+```bash
+# 1. 安装依赖
+python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+
+# 2. 配置密钥
+cp .env.example .env
+#    填入 CLAWBY_API_KEY / TG_BOT_TOKEN / TG_CHAT_ID / ADMIN_PASSWORD
+
+# 3. 获取群/话题 ID(先给 bot 发消息或拉进群)
+TG_BOT_TOKEN=xxx python3 get_chat_id.py
+#    带话题的超级群用  -100xxxxxxxxxx:话题ID  精确指定话题
+
+# 4. 启动
+set -a; source .env; set +a
+./.venv/bin/uvicorn app.main:app --port 8642
+#    管理台 http://127.0.0.1:8642/admin(用户名 admin)
+```
+
+首次启动会把运行时设置种入 SQLite——此后**管理台是唯一事实源**(环境变量仅作首次种子)。
+
+## ⚙️ 配置说明
+
+| 位置 | 内容 |
+|---|---|
+| `.env` | 密钥与部署常量:Clawby key、TG token、初始 chat id、管理密码、端口、扫描间隔 |
+| `/admin` → 阈值 | 尾盘窗口/MCap 下限、新盘窗口、大额交易 $X、静音关键词 |
+| `/admin` → 📣 消息通道 | **消息语言(EN/中文)** · TG 目标 `chat[:topic]` · **白名单** · Discord 开关 + webhook |
+| `/admin` → 🤖 AI | OpenRouter key + 模型选择 + **可编辑胜率提示词**(`{question} {outcomes} {posts} {reason_lang}`)|
+
+行为说明:白名单留空 = 开放订阅(任何人可 `/start`);中文模式下市场标题用官方
+本地化标题、判定标准走翻译链(按市场缓存),英文模式直接用原文(零翻译成本);
+配置了 webhook 后每条消息同步镜像到 Discord。
+
+## 📦 部署到服务器(systemd)
+
+```bash
+DEPLOY_HOST=ubuntu@你的服务器 ./deploy.sh ~/.ssh/你的密钥.pem
+# 首次部署后:ssh 上去编辑 /home/ubuntu/ft42-tg-bot/.env,然后
+#   sudo systemctl restart ft42bot
+# 看日志:journalctl -u ft42bot -f
+```
+
+## 🔒 安全说明
+
+- `deploy.sh` 永不同步 `.env`;请保持 chmod 600。
+- Discord webhook 地址即凭据——持有者可向你的频道发消息;请通过管理台配置,
+  泄露即在 Discord 里重新生成。
+- httpx 日志压到 WARNING,TG token 不会出现在系统日志里。
 
 ---
 
-## 📁 Project layout
-```
-app/
-  main.py        FastAPI entry: admin panel + settings API + background scanner
-  scanner.py     Core scan loop, three detectors, alert rendering
-  clawby.py      Clawby relay client (rate limiting + retry)
-  tg.py          Telegram sender (HTML, auto-chunking, multi-subscriber)
-  responder.py   Handles /start /stop /help self-subscription
-  analysis.py    Market analysis (odds, technical indicators, etc.)
-  translate.py   English criteria → Chinese (optional LLM) + Traditional→Simplified
-  db.py          SQLite state & dedup
-  config.py      Environment variables & default settings
-  admin.html     Admin panel page
-get_chat_id.py   Helper script: discover a chat id
-deploy.sh        One-command server deploy
-ft42bot.service  systemd unit file
-requirements.txt Dependencies
-```
-
----
-
-## ⚠️ Disclaimer
-This project is for information aggregation and alerting only and **does not constitute investment advice**. Prediction markets carry risk; make your own decisions.
+*Built with FastAPI · SQLite · Clawby API*

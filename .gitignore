@@ -1,13 +1,5 @@
-# Secrets & runtime state — never commit these
 .env
 *.db
-
-# Python
-__pycache__/
-*.py[cod]
 .venv/
-venv/
-
-# OS / editor
+__pycache__/
 .DS_Store
-*.swp

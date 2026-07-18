@@ -6,6 +6,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -101,7 +102,30 @@ async def api_save(payload: dict, _: bool = Depends(require_admin)):
     return {"ok": True, "saved": list(updates)}
 
 
+_models_cache = {"ts": 0.0, "data": []}
+
+
+@app.get("/api/models")
+async def api_models(_: bool = Depends(require_admin)):
+    """OpenRouter model catalog for the admin dropdown (cached 1h; on fetch
+    failure the stale list is served so the dropdown keeps working)."""
+    if time.time() - _models_cache["ts"] > 3600 or not _models_cache["data"]:
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.get("https://openrouter.ai/api/v1/models")
+                resp.raise_for_status()
+                models = sorted(
+                    ({"id": m["id"], "name": m.get("name") or m["id"]}
+                     for m in resp.json().get("data", []) if m.get("id")),
+                    key=lambda m: m["id"])
+            _models_cache.update(ts=time.time(), data=models)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("main").warning("model list fetch failed: %s", exc)
+    return {"models": _models_cache["data"]}
+
+
 @app.post("/api/test-send")
 async def api_test(_: bool = Depends(require_admin)):
-    ok = await tg.send("✅ ft42-tg-bot 测试消息 — 推送链路正常", kind="test")
+    from .i18n import t as _t
+    ok = await tg.send(_t("test_msg"), kind="test")
     return {"ok": ok}

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Deploy ft42-tg-bot to the EC2 box.
-# Usage: ./deploy.sh [path/to/pans.pem]
+# Usage: DEPLOY_HOST=ubuntu@your-server ./deploy.sh [path/to/key.pem]
 set -euo pipefail
 cd "$(dirname "$0")"
 
-PEM="${1:-$HOME/.ssh/pans.pem}"
-HOST="ubuntu@ec2-3-87-97-46.compute-1.amazonaws.com"
+PEM="${1:-$HOME/.ssh/your-key.pem}"
+HOST="${DEPLOY_HOST:?set DEPLOY_HOST=ubuntu@your-server}"
 DEST="/home/ubuntu/ft42-tg-bot"
 
 [ -f "$PEM" ] || { echo "pem not found: $PEM  (pass it as arg1)"; exit 1; }
@@ -34,5 +34,5 @@ sleep 2
 sudo systemctl --no-pager -l status ft42bot | head -12
 REMOTE
 
-echo ">>> done. admin: http://ec2-3-87-97-46.compute-1.amazonaws.com:8642/admin (user: admin)"
+echo ">>> done. admin: http://<your-server>:8642/admin (user: admin)"
 echo ">>> logs:  ssh -i $PEM $HOST 'journalctl -u ft42bot -f'"

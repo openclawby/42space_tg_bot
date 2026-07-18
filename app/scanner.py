@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import analysis, clawby, config, db, tg, translate
+from .i18n import cur_lang, t
 
 log = logging.getLogger("scanner")
 
@@ -35,8 +36,8 @@ def _fmt_ts(dt):
 
 
 def _fmt_full(dt, tz):
-    """Verbose Chinese timestamp: 2026年07月13日 19时00分00秒."""
-    return dt.astimezone(tz).strftime("%Y年%m月%d日 %H时%M分%S秒")
+    """Verbose timestamp, format follows the message language."""
+    return dt.astimezone(tz).strftime(t("ts_full"))
 
 
 def _fmt_usd(value):
@@ -80,11 +81,13 @@ def _bar(frac, width=8):
     return "▰" * filled + "▱" * (width - filled)
 
 
-def _zh_title(market):
-    """Official localized title (normalized to Simplified), else the question."""
-    tr = market.get("translation") or {}
-    title = tr.get("title") or market.get("question", "?")
-    return translate.to_simplified(str(title))
+def _title_text(market):
+    """zh: official localized title (fallback question); en: the question."""
+    if cur_lang() == "zh":
+        tr = market.get("translation") or {}
+        title = tr.get("title") or market.get("question", "?")
+        return translate.to_simplified(str(title))
+    return str(market.get("question", "?"))
 
 
 def _is_muted(market, settings):
@@ -99,16 +102,22 @@ def _is_muted(market, settings):
     return any(k in hay for k in keywords)
 
 
-def _q_link(market, text=None):
-    label = text or _zh_title(market)
-    return f'<a href="{_market_link(market)}">{tg.esc(label)}</a>'
+def _title_line(market):
+    """Headline as plain bold+underline text (no link — Telegram renders links
+    in low-contrast blue; the event link moved to the footer)."""
+    return f"📌 <b><u>{tg.esc(_title_text(market))}</u></b>"
+
+
+def _footer(market):
+    """Last content line of every alert: the event link."""
+    return f'🔗 <a href="{_market_link(market)}">' + t("view_market") + "</a>"
 
 
 import re
 
 _MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]*)\)")
 _BARE_URL = re.compile(r"https?://\S+")
-LINKS_LABEL = "相关链接："
+
 
 
 def _flatten_criteria(raw):
@@ -134,7 +143,7 @@ def _flatten_criteria(raw):
         if not line:
             continue
         if line.startswith("#"):
-            lines.append(f"【{line.lstrip('#').strip()}】")
+            lines.append(f"[{line.lstrip('#').strip()}]")
         else:
             lines.append(line)
     return "\n".join(lines), list(dict.fromkeys(links))
@@ -146,48 +155,43 @@ def _raw_criteria_en(market):
                       str(market.get("ancillaryData") or "")])
 
 
-def _raw_criteria(market):
-    tr = market.get("translation") or {}
-    ancillary = tr.get("ancillary")
-    if isinstance(ancillary, list):
-        raw = "\n".join(str(a) for a in ancillary if a)
-    else:
-        raw = str(ancillary or "")
-    if not raw.strip():
-        raw = str(market.get("description") or "")
-    return raw
-
-
-async def _criteria_zh(market):
-    """Simplified-Chinese resolution criteria (translated + cached per market)."""
-    addr = market.get("address", "")
-    cached = db.get_criteria(addr) if addr else None
-    if cached is not None:
-        return cached
-    plain, links = _flatten_criteria(_raw_criteria(market))
+async def _criteria_text(market):
+    """Resolution criteria in the active language. en: EN source flattened
+    locally (free). zh: translated via the translate chain + cached per
+    market (cache stores zh only, so switching languages is safe)."""
+    plain, links = _flatten_criteria(_raw_criteria_en(market))
     if not plain:
         return ""
-    text = await translate.to_chinese(plain[:1600])
+    if cur_lang() == "zh":
+        addr = market.get("address", "")
+        cached = db.get_criteria(addr) if addr else None
+        if cached is not None:
+            text = cached
+        else:
+            text = await translate.to_chinese(plain[:1600])
+            if addr:
+                db.set_criteria(addr, text)
+    else:
+        text = plain[:1600]
     if links:
-        text += "\n" + LINKS_LABEL + "\n" + "\n".join(links)
-    if addr:
-        db.set_criteria(addr, text)
+        text += "\n" + t("links_label") + "\n" + "\n".join(links)
     return text
 
 
 async def _criteria_quote(market):
-    text = await _criteria_zh(market)
+    text = await _criteria_text(market)
     if not text:
         return ""
     # truncate the body only - the links section is never dropped
-    if LINKS_LABEL in text:
-        body, links_part = text.split("\n" + LINKS_LABEL, 1)
-        links_part = "\n" + LINKS_LABEL + links_part
+    label = t("links_label")
+    if label in text:
+        body, links_part = text.split("\n" + label, 1)
+        links_part = "\n" + label + links_part
     else:
         body, links_part = text, ""
     if len(body) > config.CRITERIA_MAX_CHARS:
-        body = body[:config.CRITERIA_MAX_CHARS].rsplit("\n", 1)[0] + "\n…（全文见盘口链接）"
-    return (f"📋 <b>判定标准</b>\n<blockquote expandable>{tg.esc(body)}"
+        body = body[:config.CRITERIA_MAX_CHARS].rsplit("\n", 1)[0] + "\n" + t("criteria_more")
+    return (t("criteria_title") + f"\n<blockquote expandable>{tg.esc(body)}"
             f"{tg.esc(links_part)}</blockquote>")
 
 
@@ -253,7 +257,7 @@ def _odds_lines(market, max_lines=12):
         lines.append(f"{tag} {_bar(p / peak)} <b>{pct:.1f}%</b> {tg.esc(o.get('name', '?'))}"
                      f" <code>{p:.3g}</code>")
     if len(ranked) > max_lines:
-        lines.append(f"▫️ … 其余 {len(ranked) - max_lines} 个选项")
+        lines.append(t("more_outcomes", n=len(ranked) - max_lines))
     return "\n".join(lines)
 
 
@@ -265,9 +269,9 @@ def _meta_quote(market):
     line1 = (f"💰 MCap <b>{_fmt_usd(market.get('totalMarketCap'))}</b>"
              f" · Vol {_fmt_usd(market.get('volume'))}"
              f" · Pool {_fmt_usd(_pool_usd(market))}")
-    line2 = f"⏳ 最后下注 {_fmt_ts(end_dt)}"
+    line2 = t("last_bet", ts=_fmt_ts(end_dt))
     if res_dt:
-        line2 += f" · 判定 {_fmt_ts(res_dt)}"
+        line2 += t("resolves", ts=_fmt_ts(res_dt))
     line2 += f" · 👥 {market.get('traders', 0)} · UTC+{config.TZ_OFFSET_HOURS}"
     return f"<blockquote>{line1}\n{line2}</blockquote>"
 
@@ -276,7 +280,8 @@ async def _market_block(market, extra_header=""):
     parts = [
         extra_header,
         DIVIDER,
-        f"📌 <b>{_q_link(market)}</b>",
+        "",
+        _title_line(market),
         "",
         _odds_lines(market),
     ]
@@ -311,14 +316,14 @@ async def detect_ending(markets, settings, now):
         if not addr or db.was_ending_alerted(addr):
             continue
         db.mark_ending_alerted(addr)
-        header = (f"⏳ <b>尾盘预警 · 最后下注剩 {minutes_left:.0f} 分钟</b>\n"
-                  f"🇨🇳 北京时间：{_fmt_full(end_dt, DISPLAY_TZ)}\n"
-                  f"🌍 UTC时间：{_fmt_full(end_dt, timezone.utc)}")
+        header = t("ending_header", mins=minutes_left, tz=config.TZ_OFFSET_HOURS,
+                   local=_fmt_full(end_dt, DISPLAY_TZ),
+                   utc=_fmt_full(end_dt, timezone.utc))
         block = await _market_block(m, extra_header=header)
         verdict = await analysis.analyze_market(m, _raw_criteria_en(m))
         if verdict:
             block += "\n" + verdict
-        blocks.append(block)
+        blocks.append(block + "\n" + _footer(m))
     return blocks
 
 
@@ -341,7 +346,8 @@ async def detect_new(markets, settings, now, first_run):
             continue
         if _is_muted(m, settings):
             continue
-        blocks.append(await _market_block(m, extra_header="🆕 <b>新预测上线</b>"))
+        block = await _market_block(m, extra_header=t("new_header"))
+        blocks.append(block + "\n" + _footer(m))
     return blocks
 
 
@@ -390,11 +396,13 @@ async def detect_trades(markets, settings, now, first_run):
             usd_txt = f"${usd:,.0f}" if usd < 10_000 else _fmt_usd(usd)
             side = TRADE_EMOJI.get(a_type, "🔵")
             parts = [
-                f"🐋 <b>大额交易 {usd_txt}</b> {side} {tg.esc(a_type)}",
+                t("whale_header", usd=usd_txt, side=side, ttype=tg.esc(a_type)),
                 DIVIDER,
-                f"📌 <b>{_q_link(m)}</b>",
+                "",
+                _title_line(m),
+                "",
                 f"🎯 <b>{tg.esc(a.get('outcome', '?'))}</b> @ <code>{float(a.get('tradePrice') or 0):.4g}</code>"
-                f" · {float(a.get('size') or 0):,.0f} 份",
+                f" · {float(a.get('size') or 0):,.0f} " + t("shares"),
             ]
             criteria = await _criteria_quote(m)
             if criteria:
@@ -402,7 +410,8 @@ async def detect_trades(markets, settings, now, first_run):
             parts.append(
                 f"<blockquote>👤 <code>{user[:8]}…{user[-6:]}</code>"
                 f" · {_fmt_ts(trade_ts)} UTC+{config.TZ_OFFSET_HOURS}"
-                f" · 市场 MCap <b>{_fmt_usd(m.get('totalMarketCap'))}</b></blockquote>")
+                f" · " + t("market_mcap") + f" <b>{_fmt_usd(m.get('totalMarketCap'))}</b></blockquote>")
+            parts.append(_footer(m))
             blocks.append("\n".join(parts))
     if len(changed) > config.ACTIVITY_BUDGET:
         log.info("trade scan deferred %d markets to next cycle",
@@ -433,8 +442,8 @@ async def run_cycle():
             await tg.send(block, kind=kind)
             await asyncio.sleep(1.1)  # Telegram per-chat rate limit
         if len(blocks) > max_per_kind:
-            await tg.send(f"⚠️ 本轮 {kind} 告警共 {len(blocks)} 条，"
-                          f"已推送前 {max_per_kind} 条，其余见管理台日志", kind=kind)
+            await tg.send(t("overflow", n=len(blocks), kind=kind, m=max_per_kind),
+                          kind=kind)
     if first_run:
         log.info("first run: seeded %d markets silently", len(markets))
     db.prune()
